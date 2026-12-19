@@ -1,0 +1,325 @@
+-- 隨機天空盒載入器（平板觸控優化 + 強制刷新貼圖 + 破除大氣霧氣遮擋）
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Lighting = game:GetService("Lighting")
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local TextChatService = game:GetService("TextChatService")
+local ContentProvider = game:GetService("ContentProvider")
+
+local CONFIG = {
+    Ext = "jpg",                     -- 副檔名：jpg 或 png
+    StarCount = 0,                   -- 星星數量（0 代表隱藏）
+    HideAtmosphere = true,           -- 【關鍵】是否自動降低或隱藏擋住天空的遊戲大氣層(Atmosphere)霧氣
+    ManualFolders = {},              -- 留空 {} 會自動掃描全部資料夾；若要指定則填 {"skybox1", "skybox2"}
+    ChatCommand = "/sky",            -- 聊天室切換指令
+    DefaultPos = UDim2.new(1, -77, 0.5, -10),
+}
+
+local FACES = {
+    SkyboxBk = "sky512_bk",
+    SkyboxDn = "sky512_dn",
+    SkyboxFt = "sky512_ft",
+    SkyboxLf = "sky512_lf",
+    SkyboxRt = "sky512_rt",
+    SkyboxUp = "sky512_up",
+}
+
+if not (getcustomasset and isfile and isfolder) then
+    warn("[Sky] 此 executor 缺少 getcustomasset / isfile / isfolder")
+    return
+end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if env._CustomSkyCleanup then
+    pcall(env._CustomSkyCleanup)
+end
+
+local connections = {}
+
+-- 檢查資料夾內六張圖是否齊全
+local function isComplete(folder)
+    if not isfolder(folder) then return false end
+    for _, base in pairs(FACES) do
+        if not isfile(folder .. "/" .. base .. "." .. CONFIG.Ext) then
+            return false
+        end
+    end
+    return true
+end
+
+-- 掃描所有可用的天空盒資料夾
+local function scanFolders()
+    local list = {}
+    if #CONFIG.ManualFolders > 0 then
+        for _, folder in ipairs(CONFIG.ManualFolders) do
+            if isComplete(folder) then
+                table.insert(list, folder)
+            end
+        end
+    elseif type(listfiles) == "function" then
+        for _, path in ipairs(listfiles("")) do
+            local folderName = path:match("([^/\\]+)$")
+            if folderName and isComplete(folderName) then
+                table.insert(list, folderName)
+            end
+        end
+    end
+    return list
+end
+
+local valid = scanFolders()
+if #valid == 0 then
+    warn("[Sky] 找不到任何包含完整六張貼圖的天空盒資料夾")
+    return
+end
+
+local rng = Random.new(os.time() + math.floor(os.clock() * 1000))
+local currentFolder = nil
+local currentAssets = {}
+local mySky = nil
+
+-- 套用並強制刷新天空盒（同時處理大氣層遮擋）
+local function apply()
+    -- 1. 清除其他 Sky，但若已存在 mySky 則直接重建確保平板渲染管線強制重繪
+    for _, obj in ipairs(Lighting:GetChildren()) do
+        if obj:IsA("Sky") then
+            obj:Destroy()
+        elseif CONFIG.HideAtmosphere and obj:IsA("Atmosphere") then
+            obj.Density = 0
+            obj.Haze = 0
+        end
+    end
+
+    mySky = Instance.new("Sky")
+    mySky.Name = "CustomSky"
+    mySky.StarCount = CONFIG.StarCount
+    for prop, id in pairs(currentAssets) do
+        mySky[prop] = id
+    end
+    mySky.Parent = Lighting
+end
+
+-- 隨機抽取並切換至下一組天空盒
+local function switchRandomSky()
+    valid = scanFolders()
+    if #valid == 0 then
+        warn("[Sky] 切換失敗：找不到可用的天空盒資料夾")
+        return false, "無可用"
+    end
+
+    if #valid == 1 and currentFolder == valid[1] then
+        apply()
+        return false, "僅1組"
+    end
+
+    local chosen
+    if #valid == 1 then
+        chosen = valid[1]
+    else
+        repeat
+            chosen = valid[rng:NextInteger(1, #valid)]
+        until chosen ~= currentFolder
+    end
+
+    local newAssets = {}
+    local preloadList = {}
+    for prop, base in pairs(FACES) do
+        local ok, result = pcall(getcustomasset, chosen .. "/" .. base .. "." .. CONFIG.Ext)
+        if not ok or not result then
+            warn("[Sky] 讀取失敗 (" .. chosen .. "): " .. tostring(result))
+            return false, "讀取錯"
+        end
+        newAssets[prop] = result
+        table.insert(preloadList, result)
+    end
+
+    -- 強制預載貼圖，避免平板本地貼圖快取未更新
+    pcall(function()
+        ContentProvider:PreloadAsync(preloadList)
+    end)
+
+    currentFolder = chosen
+    currentAssets = newAssets
+    apply()
+    print(("[Sky] 已切換天空: %s (共 %d 組可選)"):format(chosen, #valid))
+    return true, chosen
+end
+
+-- 監聽 Lighting 防止遊戲覆蓋天空或大氣層
+table.insert(connections, Lighting.ChildAdded:Connect(function(child)
+    if child:IsA("Sky") and child ~= mySky then
+        task.defer(apply)
+    elseif CONFIG.HideAtmosphere and child:IsA("Atmosphere") then
+        task.defer(function()
+            if child and child.Parent then
+                child.Density = 0
+                child.Haze = 0
+            end
+        end)
+    end
+end))
+
+table.insert(connections, Lighting.ChildRemoved:Connect(function(child)
+    if child == mySky then
+        task.defer(apply)
+    end
+end))
+
+-- 取得最安全的 UI 掛載層級
+local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local function getSafeGuiParent()
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    local ok, core = pcall(function() return CoreGui.Name and CoreGui end)
+    if ok and core then return core end
+    return localPlayer:WaitForChild("PlayerGui")
+end
+
+-- 建立 65x20 平板觸控優化版可自由拖曳按鈕
+local function createDraggableButton()
+    local parentGui = getSafeGuiParent()
+    local guiName = "SkySwitcherMiniUI"
+
+    for _, container in ipairs({parentGui, CoreGui, localPlayer:FindFirstChild("PlayerGui")}) do
+        if container then
+            local old = container:FindFirstChild(guiName)
+            if old then old:Destroy() end
+        end
+    end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = guiName
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.DisplayOrder = 9999
+    screenGui.Parent = parentGui
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "SwitchBtn"
+    btn.Size = UDim2.new(0, 65, 0, 20)
+    btn.Position = CONFIG.DefaultPos
+    btn.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+    btn.BackgroundTransparency = 0.4
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextTransparency = 0.1
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Text = "換天空"
+    btn.Active = true
+    btn.Selectable = true
+    btn.AutoButtonColor = false
+    btn.Parent = screenGui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 5)
+    corner.Parent = btn
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Transparency = 0.65
+    stroke.Thickness = 1
+    stroke.Parent = btn
+
+    local isCooldown = false
+    local function triggerSwitch()
+        if isCooldown then return end
+        isCooldown = true
+
+        btn.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
+        local _, statusText = switchRandomSky()
+        btn.Text = statusText or "已切換"
+
+        task.delay(0.15, function()
+            if btn and btn.Parent then
+                btn.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+            end
+        end)
+
+        task.delay(1.2, function()
+            isCooldown = false
+            if btn and btn.Parent then
+                btn.Text = "換天空"
+            end
+        end)
+    end
+
+    local dragging = false
+    local hasDragged = false
+    local dragStart = nil
+    local startPos = nil
+
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            hasDragged = false
+            dragStart = input.Position
+            startPos = btn.Position
+            btn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+        end
+    end)
+
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            if delta.Magnitude > 15 then
+                hasDragged = true
+            end
+            if hasDragged then
+                local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1920, 1080)
+                local newX = math.clamp(startPos.X.Offset + delta.X, -viewport.X + 65, viewport.X - 65)
+                local newY = math.clamp(startPos.Y.Offset + delta.Y, -viewport.Y + 20, viewport.Y - 20)
+                btn.Position = UDim2.new(startPos.X.Scale, newX, startPos.Y.Scale, newY)
+            end
+        end
+    end))
+
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            btn.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+            if not hasDragged then
+                triggerSwitch()
+            end
+        end
+    end))
+
+    return screenGui
+end
+
+-- 綁定聊天指令
+local function handleChatCommand(msg)
+    if type(msg) ~= "string" then return end
+    local cleanMsg = msg:lower():match("^%s*(.-)%s*$")
+    if cleanMsg == CONFIG.ChatCommand:lower() or cleanMsg == "/nextsky" then
+        switchRandomSky()
+    end
+end
+
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+    table.insert(connections, TextChatService.SendingMessage:Connect(function(textChatMessage)
+        handleChatCommand(textChatMessage.Text)
+    end))
+end
+
+table.insert(connections, localPlayer.Chatted:Connect(handleChatCommand))
+
+local activeGui = createDraggableButton()
+
+env._CustomSkyCleanup = function()
+    for _, conn in ipairs(connections) do
+        if conn.Connected then conn:Disconnect() end
+    end
+    if activeGui and activeGui.Parent then
+        activeGui:Destroy()
+    end
+    if mySky and mySky.Parent then
+        mySky:Destroy()
+    end
+end
+
+switchRandomSky()
