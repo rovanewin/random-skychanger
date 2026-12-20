@@ -1,4 +1,4 @@
--- 隨機天空盒載入器（平板觸控優化 + 強制刷新貼圖 + 破除大氣霧氣遮擋）
+-- 循序天空盒載入器 v3（僅自己可見、Delta、切換下一個、平板觸控優化）
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Lighting = game:GetService("Lighting")
@@ -9,11 +9,16 @@ local TextChatService = game:GetService("TextChatService")
 local ContentProvider = game:GetService("ContentProvider")
 
 local CONFIG = {
-    Ext = "jpg",                     -- 副檔名：jpg 或 png
-    StarCount = 0,                   -- 星星數量（0 代表隱藏）
-    HideAtmosphere = true,           -- 【關鍵】是否自動降低或隱藏擋住天空的遊戲大氣層(Atmosphere)霧氣
-    ManualFolders = {},              -- 留空 {} 會自動掃描全部資料夾；若要指定則填 {"skybox1", "skybox2"}
-    ChatCommand = "/sky",            -- 聊天室切換指令
+    Extensions = { "jpg", "png", "webp" }, -- 依序嘗試的副檔名
+    StarCount = 0,                         -- 星星數量（0 代表隱藏）
+    CelestialBodiesShown = false,            -- 若天空盒自帶日/月建議 false
+    HideAtmosphere = true,                 -- 壓低遊戲內建 Atmosphere 霧氣
+    ManualFolders = {},                    -- 留空 {} 自動掃描；若指定則依此順序切換
+    AutoPrefix = "skybox",                 -- 手動與自動掃描都沒抓到時的備援前綴
+    MaxScan = 50,
+    ZeroPad = 0,
+    ChatCommand = "/sky",                  -- 聊天室切換指令
+    StateFile = "skybox_next_index.txt",   -- 記錄目前組別名稱（重跑接續下一個）
     DefaultPos = UDim2.new(1, -77, 0.5, -10),
 }
 
@@ -37,137 +42,207 @@ if env._CustomSkyCleanup then
 end
 
 local connections = {}
+local isApplying = false
+local mySky = nil
+local currentIndex = 0
+local currentFolder = nil
+local currentAssets = {}
 
--- 檢查資料夾內六張圖是否齊全
-local function isComplete(folder)
-    if not isfolder(folder) then return false end
-    for _, base in pairs(FACES) do
-        if not isfile(folder .. "/" .. base .. "." .. CONFIG.Ext) then
-            return false
+local function findFaceFile(folder, base)
+    for _, ext in ipairs(CONFIG.Extensions) do
+        local path = folder .. "/" .. base .. "." .. ext
+        if isfile(path) then
+            return path
         end
     end
-    return true
+    return nil
 end
 
--- 掃描所有可用的天空盒資料夾
+local function resolveFolder(folder)
+    if not isfolder(folder) then return nil end
+    local paths, missing = {}, {}
+    for prop, base in pairs(FACES) do
+        local p = findFaceFile(folder, base)
+        if p then
+            paths[prop] = p
+        else
+            table.insert(missing, base)
+        end
+    end
+    if #missing > 0 then
+        warn(("[Sky] 略過 %s（缺少: %s）"):format(folder, table.concat(missing, ", ")))
+        return nil
+    end
+    return paths
+end
+
 local function scanFolders()
-    local list = {}
+    local list, seen = {}, {}
+
+    local function tryAdd(name)
+        if type(name) ~= "string" or name == "" or seen[name] then return end
+        local paths = resolveFolder(name)
+        if paths then
+            seen[name] = true
+            table.insert(list, { name = name, paths = paths })
+        end
+    end
+
     if #CONFIG.ManualFolders > 0 then
         for _, folder in ipairs(CONFIG.ManualFolders) do
-            if isComplete(folder) then
-                table.insert(list, folder)
+            tryAdd(folder)
+        end
+    else
+        if type(listfiles) == "function" then
+            local ok, entries = pcall(listfiles, "")
+            if ok and type(entries) == "table" then
+                local names = {}
+                for _, path in ipairs(entries) do
+                    local folderName = path:match("([^/\\]+)$")
+                    if folderName and isfolder(folderName) then
+                        table.insert(names, folderName)
+                    end
+                end
+                table.sort(names)
+                for _, name in ipairs(names) do
+                    tryAdd(name)
+                end
             end
         end
-    elseif type(listfiles) == "function" then
-        for _, path in ipairs(listfiles("")) do
-            local folderName = path:match("([^/\\]+)$")
-            if folderName and isComplete(folderName) then
-                table.insert(list, folderName)
+
+        if #list == 0 and CONFIG.MaxScan > 0 then
+            for i = 1, CONFIG.MaxScan do
+                local candidate = (CONFIG.ZeroPad and CONFIG.ZeroPad > 0)
+                    and string.format("%s%0" .. tostring(CONFIG.ZeroPad) .. "d", CONFIG.AutoPrefix, i)
+                    or (CONFIG.AutoPrefix .. tostring(i))
+                tryAdd(candidate)
             end
         end
     end
+
     return list
 end
 
-local valid = scanFolders()
-if #valid == 0 then
-    warn("[Sky] 找不到任何包含完整六張貼圖的天空盒資料夾")
-    return
+local function loadSavedFolder()
+    if not (CONFIG.StateFile and readfile and isfile and isfile(CONFIG.StateFile)) then
+        return nil
+    end
+    local ok, content = pcall(readfile, CONFIG.StateFile)
+    if ok and type(content) == "string" then
+        local trimmed = content:gsub("%s+", "")
+        if trimmed ~= "" then return trimmed end
+    end
+    return nil
 end
 
-local rng = Random.new(os.time() + math.floor(os.clock() * 1000))
-local currentFolder = nil
-local currentAssets = {}
-local mySky = nil
+local function saveCurrentFolder(folderName)
+    if CONFIG.StateFile and writefile and folderName then
+        pcall(writefile, CONFIG.StateFile, folderName)
+    end
+end
 
--- 套用並強制刷新天空盒（同時處理大氣層遮擋）
-local function apply()
-    -- 1. 清除其他 Sky，但若已存在 mySky 則直接重建確保平板渲染管線強制重繪
-    for _, obj in ipairs(Lighting:GetChildren()) do
-        if obj:IsA("Sky") then
-            obj:Destroy()
-        elseif CONFIG.HideAtmosphere and obj:IsA("Atmosphere") then
+local function hideAtmosphere(obj)
+    if CONFIG.HideAtmosphere and obj and obj:IsA("Atmosphere") then
+        pcall(function()
             obj.Density = 0
             obj.Haze = 0
-        end
+            obj.Glare = 0
+        end)
     end
-
-    mySky = Instance.new("Sky")
-    mySky.Name = "CustomSky"
-    mySky.StarCount = CONFIG.StarCount
-    for prop, id in pairs(currentAssets) do
-        mySky[prop] = id
-    end
-    mySky.Parent = Lighting
 end
 
--- 隨機抽取並切換至下一組天空盒
-local function switchRandomSky()
-    valid = scanFolders()
+local function apply()
+    if isApplying then return end
+    isApplying = true
+
+    local ok, err = pcall(function()
+        for _, obj in ipairs(Lighting:GetChildren()) do
+            if obj:IsA("Sky") then
+                obj:Destroy()
+            elseif obj:IsA("Atmosphere") then
+                hideAtmosphere(obj)
+            end
+        end
+
+        local sky = Instance.new("Sky")
+        sky.Name = "CustomSky"
+        sky.StarCount = CONFIG.StarCount
+        sky.CelestialBodiesShown = CONFIG.CelestialBodiesShown
+        for prop, assetId in pairs(currentAssets) do
+            sky[prop] = assetId
+        end
+        mySky = sky
+        sky.Parent = Lighting
+    end)
+
+    isApplying = false
+    if not ok then
+        warn("[Sky] 套用失敗: " .. tostring(err))
+    end
+end
+
+local function switchNextSky()
+    local valid = scanFolders()
     if #valid == 0 then
-        warn("[Sky] 切換失敗：找不到可用的天空盒資料夾")
+        warn("[Sky] 找不到任何完整六面天空盒資料夾")
         return false, "無可用"
     end
 
-    if #valid == 1 and currentFolder == valid[1] then
-        apply()
-        return false, "僅1組"
+    if currentIndex == 0 then
+        local saved = loadSavedFolder()
+        if saved then
+            for i, item in ipairs(valid) do
+                if item.name == saved then
+                    currentIndex = i
+                    break
+                end
+            end
+        end
     end
 
-    local chosen
-    if #valid == 1 then
-        chosen = valid[1]
-    else
-        repeat
-            chosen = valid[rng:NextInteger(1, #valid)]
-        until chosen ~= currentFolder
-    end
+    local nextIndex = (currentIndex % #valid) + 1
+    local chosen = valid[nextIndex]
 
-    local newAssets = {}
-    local preloadList = {}
-    for prop, base in pairs(FACES) do
-        local ok, result = pcall(getcustomasset, chosen .. "/" .. base .. "." .. CONFIG.Ext)
-        if not ok or not result then
-            warn("[Sky] 讀取失敗 (" .. chosen .. "): " .. tostring(result))
+    local newAssets, preloadList = {}, {}
+    for prop, path in pairs(chosen.paths) do
+        local ok, result = pcall(getcustomasset, path)
+        if not ok or not result or result == "" then
+            warn(("[Sky] 讀取失敗 (%s): %s"):format(path, tostring(result)))
             return false, "讀取錯"
         end
         newAssets[prop] = result
         table.insert(preloadList, result)
     end
 
-    -- 強制預載貼圖，避免平板本地貼圖快取未更新
     pcall(function()
         ContentProvider:PreloadAsync(preloadList)
     end)
 
-    currentFolder = chosen
+    currentIndex = nextIndex
+    currentFolder = chosen.name
     currentAssets = newAssets
+    saveCurrentFolder(chosen.name)
     apply()
-    print(("[Sky] 已切換天空: %s (共 %d 組可選)"):format(chosen, #valid))
-    return true, chosen
+
+    print(("[Sky] 已切換至下一個天空: %s (%d/%d)"):format(chosen.name, currentIndex, #valid))
+    return true, chosen.name
 end
 
--- 監聽 Lighting 防止遊戲覆蓋天空或大氣層
 table.insert(connections, Lighting.ChildAdded:Connect(function(child)
+    if isApplying then return end
     if child:IsA("Sky") and child ~= mySky then
         task.defer(apply)
-    elseif CONFIG.HideAtmosphere and child:IsA("Atmosphere") then
-        task.defer(function()
-            if child and child.Parent then
-                child.Density = 0
-                child.Haze = 0
-            end
-        end)
+    elseif child:IsA("Atmosphere") then
+        task.defer(hideAtmosphere, child)
     end
 end))
 
 table.insert(connections, Lighting.ChildRemoved:Connect(function(child)
-    if child == mySky then
+    if not isApplying and child == mySky then
         task.defer(apply)
     end
 end))
 
--- 取得最安全的 UI 掛載層級
 local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
 local function getSafeGuiParent()
@@ -180,12 +255,11 @@ local function getSafeGuiParent()
     return localPlayer:WaitForChild("PlayerGui")
 end
 
--- 建立 65x20 平板觸控優化版可自由拖曳按鈕
 local function createDraggableButton()
     local parentGui = getSafeGuiParent()
     local guiName = "SkySwitcherMiniUI"
 
-    for _, container in ipairs({parentGui, CoreGui, localPlayer:FindFirstChild("PlayerGui")}) do
+    for _, container in ipairs({ parentGui, CoreGui, localPlayer:FindFirstChild("PlayerGui") }) do
         if container then
             local old = container:FindFirstChild(guiName)
             if old then old:Destroy() end
@@ -209,15 +283,13 @@ local function createDraggableButton()
     btn.TextTransparency = 0.1
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 11
-    btn.Text = "換天空"
+    btn.Text = "下一個"
     btn.Active = true
     btn.Selectable = true
     btn.AutoButtonColor = false
     btn.Parent = screenGui
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 5)
-    corner.Parent = btn
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
 
     local stroke = Instance.new("UIStroke")
     stroke.Color = Color3.fromRGB(255, 255, 255)
@@ -231,7 +303,7 @@ local function createDraggableButton()
         isCooldown = true
 
         btn.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
-        local _, statusText = switchRandomSky()
+        local _, statusText = switchNextSky()
         btn.Text = statusText or "已切換"
 
         task.delay(0.15, function()
@@ -240,21 +312,19 @@ local function createDraggableButton()
             end
         end)
 
-        task.delay(1.2, function()
+        task.delay(0.8, function()
             isCooldown = false
             if btn and btn.Parent then
-                btn.Text = "換天空"
+                btn.Text = "下一個"
             end
         end)
     end
 
-    local dragging = false
-    local hasDragged = false
-    local dragStart = nil
-    local startPos = nil
+    local dragging, hasDragged = false, false
+    local dragStart, startPos = nil, nil
 
     btn.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType.Touch then
             dragging = true
             hasDragged = false
             dragStart = input.Position
@@ -279,7 +349,7 @@ local function createDraggableButton()
     end))
 
     table.insert(connections, UserInputService.InputEnded:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType.Touch) then
             dragging = false
             btn.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
             if not hasDragged then
@@ -291,12 +361,15 @@ local function createDraggableButton()
     return screenGui
 end
 
--- 綁定聊天指令
+local lastChatTrigger = 0
 local function handleChatCommand(msg)
     if type(msg) ~= "string" then return end
     local cleanMsg = msg:lower():match("^%s*(.-)%s*$")
     if cleanMsg == CONFIG.ChatCommand:lower() or cleanMsg == "/nextsky" then
-        switchRandomSky()
+        local now = os.clock()
+        if now - lastChatTrigger < 0.3 then return end
+        lastChatTrigger = now
+        switchNextSky()
     end
 end
 
@@ -322,4 +395,4 @@ env._CustomSkyCleanup = function()
     end
 end
 
-switchRandomSky()
+switchNextSky()
